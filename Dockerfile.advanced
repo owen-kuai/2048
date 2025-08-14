@@ -1,0 +1,104 @@
+FROM 10.190.25.57/library/cuda:12.2.2-cudnn8-devel-ubuntu22.04-cv2-conda-fast-reid-v1
+
+# Set timezone and create non-root user in single layer
+RUN ln -snf /usr/share/zoneinfo/PRC /etc/localtime && \
+    echo PRC > /etc/timezone && \
+    groupadd -r appuser && \
+    useradd -r -g appuser -d /opt/application -s /sbin/nologin appuser && \
+    mkdir -p /var/logs/sign_detection && \
+    chown -R appuser:appuser /var/logs/sign_detection
+
+# Set working directory
+WORKDIR /opt/application/{{deployment_name}}
+
+# Copy application files and change ownership
+COPY --chown=appuser:appuser ${file} .
+
+# Create configuration file as a separate file for better maintainability
+COPY --chown=appuser:appuser <<EOF sign_config.yaml
+MODEL_PATH: /data/cicd_cv/model_save/sign_v2505272/model_best.pth
+CONFIG_FILE: /data/cicd_cv/model_save/sign_v2505272/config.yaml
+BATCH_SIZE: 16
+THRESH: 0.9
+SCENES:
+  0: fu
+  1: zheng
+SERVER:
+  HOST: 0.0.0.0
+  PORT: 29338
+LOGGING:
+  LEVEL: DEBUG
+  LOG_DIR: /var/logs/sign_detection
+  ROTATION_WHEN: MIDNIGHT
+  BACKUP_COUNT: 7
+  FORMAT: "%(asctime)s - %(levelname)s - %(message)s"
+ENVIRONMENT:
+  KMP_DUPLICATE_LIB_OK: "TRUE"
+EOF
+
+# Create optimized startup script
+COPY --chown=appuser:appuser <<EOF start.sh
+#!/bin/bash
+set -euo pipefail
+
+# Function for graceful shutdown
+cleanup() {
+    echo "Shutting down gracefully..."
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child"
+}
+
+# Set up signal handlers
+trap cleanup SIGTERM SIGINT
+
+# Export environment variables
+export TF_FORCE_GPU_ALLOW_GROWTH=true
+export CUDA_VISIBLE_DEVICES=0
+
+# Change to application directory
+cd fast-reid/sign_inference
+
+# Activate conda environment
+source /opt/conda/etc/profile.d/conda.sh
+conda activate fast-reid
+
+# Start gunicorn with optimized settings
+exec gunicorn \
+    --workers 60 \
+    --bind 0.0.0.0:29338 \
+    --timeout 30 \
+    --worker-class sync \
+    --worker-connections 1000 \
+    --max-requests 1000 \
+    --max-requests-jitter 100 \
+    --preload \
+    --access-logfile /var/logs/sign_detection/access.log \
+    --error-logfile /var/logs/sign_detection/error.log \
+    --log-level info \
+    --capture-output \
+    --enable-stdio-inheritance \
+    api_detection_scene:app &
+
+child=$!
+wait "$child"
+EOF
+
+# Make startup script executable
+RUN chmod +x start.sh
+
+# Switch to non-root user
+USER appuser
+
+# Add health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:29338/health || exit 1
+
+# Expose port
+EXPOSE 29338
+
+# Set environment variables
+ENV TF_FORCE_GPU_ALLOW_GROWTH=true
+ENV PYTHONUNBUFFERED=1
+
+# Use exec form for better signal handling
+CMD ["./start.sh"]
